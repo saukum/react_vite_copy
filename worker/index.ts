@@ -1,5 +1,6 @@
 import { handleConsultant } from './consultant'
 import { handleOrderConfirm } from './order'
+import { handlePhoto, handleStudio, sitePhotos } from './studio'
 import {
   MAX_QUANTITY,
   deliveryPrice,
@@ -73,13 +74,28 @@ async function createOrder(request: Request) {
   return Response.json(order, { status: 201 })
 }
 
+// Фото, которые владелец поставил на сайт через «Фотостудию», заменяют рисунок товара
+async function listProducts(env: Env): Promise<Response> {
+  const photos = await sitePhotos(env)
+  return Response.json(
+    products.map((product) => ({ ...product, photo: photos.get(product.id) })),
+  )
+}
+
 export default {
-  fetch(request, env) {
+  async fetch(request, env): Promise<Response> {
     const { pathname } = new URL(request.url)
 
     if (pathname === '/api/products' && request.method === 'GET') {
-      return Response.json(products)
+      return listProducts(env)
     }
+
+    if (pathname.startsWith('/api/photo/') && request.method === 'GET') {
+      return handlePhoto(request, env, pathname)
+    }
+
+    const studio = await handleStudio(request, env, pathname)
+    if (studio) return studio
 
     if (pathname === '/api/orders' && request.method === 'POST') {
       return createOrder(request)

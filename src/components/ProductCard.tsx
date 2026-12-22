@@ -27,7 +27,16 @@ export function ProductCard({ product, quantity, onQuantityChange }: Props) {
           </Badge>
         )}
         <div className="aspect-square w-full max-w-37.5">
-          <ToyArt shape={product.shape} colors={product.colors} />
+          {product.photo ? (
+            <img
+              src={product.photo}
+              alt={product.name}
+              loading="lazy"
+              className="size-full rounded-md object-contain"
+            />
+          ) : (
+            <ToyArt shape={product.shape} colors={product.colors} />
+          )}
         </div>
       </div>
 

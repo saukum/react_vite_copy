@@ -34,6 +34,8 @@ export interface Product {
   color: string
   colors: [string, string]
   badge?: string
+  /** Адрес фото, если владелец заменил рисунок через «Фотостудию»; задаёт сервер */
+  photo?: string
 }
 
 export const products: Product[] = [

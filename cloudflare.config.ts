@@ -15,6 +15,10 @@ export default defineConfig({
     env: {
       // Workers AI для консультанта; локально ходит в настоящий Cloudflare
       AI: bindings.ai({ dev: { remote: true } }),
+      // «Фотостудия»: версии фото и фото на сайте
+      PHOTOS: bindings.r2(),
+      // Пароль «Фотостудии»; без него страница выключена (локально: файл .dev.vars)
+      STUDIO_TOKEN: bindings.secret(),
     },
   },
 })
