@@ -1,5 +1,10 @@
 // «Фотостудия»: владелец магазина улучшает фото товаров нейросетью.
-// Версии лежат в R2 (binding PHOTOS), фото на сайте — в префиксе `site/`.
+// Всё хранится в Workers KV (binding PHOTOS):
+//   idx:<товар>          список версий (JSON с промптами)
+//   img:<товар>:<версия> картинка версии
+//   src:<товар>          своё исходное фото
+//   site:<товар>         фото, которое стоит на сайте
+//   site-index           какие товары на сайте с фото: { товар: { version, at } }
 import { products, type Product } from '../shared/catalog'
 import {
   IMAGE_MODEL,
@@ -18,10 +23,13 @@ const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp']
 /** Запас на поля формы поверх самой картинки */
 const FORM_OVERHEAD = 64 * 1024
 
-const versionKey = (productId: string, versionId: string) =>
-  `studio/${productId}/v/${versionId}`
-const sourceKey = (productId: string) => `studio/${productId}/source`
-const siteKey = (productId: string) => `site/${productId}`
+const indexKey = (productId: string) => `idx:${productId}`
+const imageKey = (productId: string, versionId: string) => `img:${productId}:${versionId}`
+const sourceKey = (productId: string) => `src:${productId}`
+const siteKey = (productId: string) => `site:${productId}`
+const SITE_INDEX = 'site-index'
+
+type SiteIndex = Record<string, { version: string; at: number }>
 
 function fail(message: string, status = 400) {
   return Response.json({ error: message }, { status })
@@ -111,40 +119,28 @@ async function handleTranslate(request: Request, env: Env): Promise<Response> {
 // ---------- Версии ----------
 
 async function listVersions(env: Env, productId: string): Promise<PhotoVersion[]> {
-  const versions: PhotoVersion[] = []
-  const prefix = versionKey(productId, '')
-  let cursor: string | undefined
-  do {
-    const page = await env.PHOTOS.list({
-      prefix,
-      cursor,
-      include: ['customMetadata'],
-    })
-    for (const object of page.objects) {
-      const meta = object.customMetadata ?? {}
-      versions.push({
-        id: object.key.slice(prefix.length),
-        createdAt: meta.createdAt ?? object.uploaded.toISOString(),
-        prompt: meta.prompt ?? '',
-        promptEn: meta.promptEn ?? '',
-      })
-    }
-    cursor = page.truncated ? page.cursor : undefined
-  } while (cursor)
+  const versions = await env.PHOTOS.get<PhotoVersion[]>(indexKey(productId), 'json')
+  return (versions ?? []).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+}
 
-  return versions.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+async function readSiteIndex(env: Env, cacheTtl?: number): Promise<SiteIndex> {
+  const index = await env.PHOTOS.get<SiteIndex>(SITE_INDEX, {
+    type: 'json',
+    cacheTtl,
+  })
+  return index ?? {}
 }
 
 async function handleState(env: Env, product: Product): Promise<Response> {
   const [versions, source, site] = await Promise.all([
     listVersions(env, product.id),
-    env.PHOTOS.head(sourceKey(product.id)),
-    env.PHOTOS.head(siteKey(product.id)),
+    env.PHOTOS.get(sourceKey(product.id), 'arrayBuffer'),
+    readSiteIndex(env),
   ])
   const state: StudioState = {
     versions,
     hasSource: source !== null,
-    published: site?.customMetadata?.version ?? null,
+    published: site[product.id]?.version ?? null,
   }
   return Response.json(state)
 }
@@ -220,9 +216,9 @@ async function handleGenerate(request: Request, env: Env): Promise<Response> {
     if (typeof read === 'string') return fail(read)
     source = read
   } else {
-    const stored = await env.PHOTOS.get(sourceKey(product.id))
+    const stored = await env.PHOTOS.get(sourceKey(product.id), 'arrayBuffer')
     if (!stored) return fail('Нет исходного фото')
-    source = new Uint8Array(await stored.arrayBuffer())
+    source = new Uint8Array(stored)
   }
 
   // Лимит проверяем до обращения к модели: каждая генерация стоит денег
@@ -259,8 +255,7 @@ async function handleGenerate(request: Request, env: Env): Promise<Response> {
     return fail('Модель не смогла создать фото. Попробуйте ещё раз или измените промпт.', 502)
   }
 
-  const type = sniffImageType(result)
-  if (!type) {
+  if (!sniffImageType(result)) {
     console.error('studio generate: unknown image format')
     return fail('Модель вернула не картинку. Попробуйте ещё раз.', 502)
   }
@@ -271,24 +266,19 @@ async function handleGenerate(request: Request, env: Env): Promise<Response> {
     prompt,
     promptEn,
   }
-  await env.PHOTOS.put(versionKey(product.id, version.id), result, {
-    httpMetadata: { contentType: type },
-    customMetadata: {
-      createdAt: version.createdAt,
-      prompt: version.prompt,
-      promptEn: version.promptEn,
-    },
-  })
+  // Сначала картинка, потом запись в списке: так в списке не бывает версий без картинки
+  await env.PHOTOS.put(imageKey(product.id, version.id), result)
+  await env.PHOTOS.put(indexKey(product.id), JSON.stringify([version, ...existing]))
   return Response.json(version, { status: 201 })
 }
 
 // ---------- Картинки, исходник, сайт ----------
 
-async function serveObject(object: R2ObjectBody | null, cache: string): Promise<Response> {
-  if (!object) return fail('Не найдено', 404)
-  return new Response(object.body, {
+function serveImage(bytes: ArrayBuffer | null, cache: string): Response {
+  if (!bytes) return fail('Не найдено', 404)
+  return new Response(bytes, {
     headers: {
-      'Content-Type': object.httpMetadata?.contentType ?? 'image/png',
+      'Content-Type': sniffImageType(new Uint8Array(bytes)) ?? 'image/png',
       'Cache-Control': cache,
     },
   })
@@ -299,12 +289,11 @@ async function handleSourceUpload(request: Request, env: Env, product: Product):
   const bytes = await request.arrayBuffer()
   if (bytes.byteLength === 0) return fail('Файл пустой')
   if (bytes.byteLength > MAX_UPLOAD_BYTES) return fail('Фото больше 4 МБ', 413)
-  const type = sniffImageType(new Uint8Array(bytes))
-  if (!type) return fail('Нужно фото в формате PNG, JPEG или WebP')
+  if (!sniffImageType(new Uint8Array(bytes))) {
+    return fail('Нужно фото в формате PNG, JPEG или WebP')
+  }
 
-  await env.PHOTOS.put(sourceKey(product.id), bytes, {
-    httpMetadata: { contentType: type },
-  })
+  await env.PHOTOS.put(sourceKey(product.id), bytes)
   return Response.json({ ok: true })
 }
 
@@ -314,22 +303,39 @@ async function handlePublish(request: Request, env: Env): Promise<Response> {
   const versionId = String(body?.version ?? '')
   if (!product || !UUID.test(versionId)) return fail('Выберите версию')
 
-  const object = await env.PHOTOS.get(versionKey(product.id, versionId))
-  if (!object) return fail('Такой версии нет', 404)
+  const image = await env.PHOTOS.get(imageKey(product.id, versionId), 'arrayBuffer')
+  if (!image) return fail('Такой версии нет', 404)
 
-  await env.PHOTOS.put(siteKey(product.id), await object.arrayBuffer(), {
-    httpMetadata: { contentType: object.httpMetadata?.contentType ?? 'image/png' },
-    customMetadata: { version: versionId },
-  })
+  await env.PHOTOS.put(siteKey(product.id), image)
+  const index = await readSiteIndex(env)
+  index[product.id] = { version: versionId, at: Date.now() }
+  await env.PHOTOS.put(SITE_INDEX, JSON.stringify(index))
   return Response.json({ published: versionId })
 }
 
-async function handleDeleteVersion(env: Env, product: Product, versionId: string): Promise<Response> {
-  const site = await env.PHOTOS.head(siteKey(product.id))
-  if (site?.customMetadata?.version === versionId) {
+async function handleUnpublish(env: Env, product: Product): Promise<Response> {
+  const index = await readSiteIndex(env)
+  delete index[product.id]
+  await env.PHOTOS.put(SITE_INDEX, JSON.stringify(index))
+  await env.PHOTOS.delete(siteKey(product.id))
+  return Response.json({ published: null })
+}
+
+async function handleDeleteVersion(
+  env: Env,
+  product: Product,
+  versionId: string,
+): Promise<Response> {
+  const site = await readSiteIndex(env)
+  if (site[product.id]?.version === versionId) {
     return fail('Эта версия стоит на сайте. Сначала верните прежнее фото.', 409)
   }
-  await env.PHOTOS.delete(versionKey(product.id, versionId))
+  const versions = await listVersions(env, product.id)
+  await env.PHOTOS.put(
+    indexKey(product.id),
+    JSON.stringify(versions.filter((version) => version.id !== versionId)),
+  )
+  await env.PHOTOS.delete(imageKey(product.id, versionId))
   return Response.json({ ok: true })
 }
 
@@ -359,14 +365,14 @@ export async function handleStudio(
 
   if (route === 'state' && method === 'GET') return handleState(env, product)
 
-  if (route === 'unpublish' && method === 'POST') {
-    await env.PHOTOS.delete(siteKey(product.id))
-    return Response.json({ published: null })
-  }
+  if (route === 'unpublish' && method === 'POST') return handleUnpublish(env, product)
 
   if (route === 'source') {
     if (method === 'GET') {
-      return serveObject(await env.PHOTOS.get(sourceKey(product.id)), 'private, no-store')
+      return serveImage(
+        await env.PHOTOS.get(sourceKey(product.id), 'arrayBuffer'),
+        'private, no-store',
+      )
     }
     if (method === 'PUT') return handleSourceUpload(request, env, product)
     if (method === 'DELETE') {
@@ -377,8 +383,8 @@ export async function handleStudio(
 
   if (route === 'version' && UUID.test(extra ?? '')) {
     if (method === 'GET') {
-      return serveObject(
-        await env.PHOTOS.get(versionKey(product.id, extra)),
+      return serveImage(
+        await env.PHOTOS.get(imageKey(product.id, extra), 'arrayBuffer'),
         'private, max-age=31536000, immutable',
       )
     }
@@ -394,29 +400,27 @@ export async function handleStudio(
 export async function sitePhotos(env: Env): Promise<Map<string, string>> {
   const photos = new Map<string, string>()
   try {
-    let cursor: string | undefined
-    do {
-      const page = await env.PHOTOS.list({ prefix: 'site/', cursor })
-      for (const object of page.objects) {
-        const id = object.key.slice('site/'.length)
-        if (findProduct(id)) {
-          photos.set(id, `/api/photo/${id}?v=${object.uploaded.getTime()}`)
-        }
-      }
-      cursor = page.truncated ? page.cursor : undefined
-    } while (cursor)
+    // Кэш на минуту: каталог открывают часто, а фото меняют редко
+    const index = await readSiteIndex(env, 60)
+    for (const [id, entry] of Object.entries(index)) {
+      if (findProduct(id)) photos.set(id, `/api/photo/${id}?v=${entry.at}`)
+    }
   } catch (cause) {
     console.error('site photos unavailable', cause)
   }
   return photos
 }
 
-export async function handlePhoto(request: Request, env: Env, pathname: string): Promise<Response> {
+export async function handlePhoto(
+  request: Request,
+  env: Env,
+  pathname: string,
+): Promise<Response> {
   const product = findProduct(pathname.slice('/api/photo/'.length))
   if (!product) return fail('Не найдено', 404)
   const versioned = new URL(request.url).searchParams.has('v')
-  return serveObject(
-    await env.PHOTOS.get(siteKey(product.id)),
+  return serveImage(
+    await env.PHOTOS.get(siteKey(product.id), 'arrayBuffer'),
     versioned ? 'public, max-age=31536000, immutable' : 'public, max-age=300',
   )
 }
