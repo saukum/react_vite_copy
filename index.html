@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta
+      name="description"
+      content="Ёлкино: ёлочные шары, фигурки, верхушки и гирлянды"
+    />
+    <!-- Список товаров запрашиваем сразу, не дожидаясь загрузки скрипта -->
+    <link rel="preload" as="fetch" href="/api/products" crossorigin="anonymous" />
+    <title>Ёлкино — новогодние игрушки</title>
+    <style>
+      /* Фон до загрузки скриптов, чтобы тёмная тема не вспыхивала белым */
+      html {
+        background: #f7f5f0;
+      }
+      html.dark {
+        background: #141414;
+        color-scheme: dark;
+      }
+    </style>
+    <script>
+      // Тема ставится до отрисовки страницы, иначе она мигнёт светлой.
+      {
+        let theme = null
+        try {
+          theme = localStorage.getItem('theme')
+        } catch {}
+        if (theme !== 'light' && theme !== 'dark') {
+          theme = matchMedia('(prefers-color-scheme: dark)').matches
+            ? 'dark'
+            : 'light'
+        }
+        document.documentElement.classList.toggle('dark', theme === 'dark')
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
